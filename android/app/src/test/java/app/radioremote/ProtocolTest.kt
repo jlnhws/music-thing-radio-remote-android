@@ -24,6 +24,23 @@ class ProtocolTest {
         assertEquals(0x0F, r[4].toInt())
     }
 
+    // Expected bytes follow 8mu v1.5.2 midi.cpp / config_model.cpp with the default bank (channel 1).
+    @Test fun matches8muDefaults() {
+        for (i in 0 until 8) assertEquals(b(0xB0, 34 + i, 77).hex(), Protocol.cc(Protocol.FADER_CC + i, 77).hex())
+        for (i in 0 until 4) assertEquals(b(0xB0, 42 + i, 77).hex(), Protocol.cc(Protocol.GESTURE_CC + i, 77).hex())
+        for (n in intArrayOf(36, 48, 60, 72)) {
+            assertEquals(b(0x90, n, 64).hex(), Protocol.noteOn(n).hex())
+            assertEquals(b(0x80, n, 0).hex(), Protocol.noteOff(n).hex())
+        }
+        val bank = ArrayList<Int>()
+        repeat(2) { repeat(16) { bank += 1 }; repeat(16) { bank += 34 + it } }
+        repeat(2) { for (n in intArrayOf(36, 48, 60, 72)) bank += listOf(1, 0, n, 64) }
+        // the SAMD21 build stamps "SAMD" into device bytes 9-12; we leave them zero
+        val dev = listOf(1, 0, 0, 0, 0, 0, 0, 1) + List(8) { 0 }
+        val want = listOf(0xF0, 0x7D, 0, 0, 0x0F, 6, 1, 5, 2) + dev + bank + 0xF7
+        assertEquals(b(*want.toIntArray()).hex(), Protocol.configReply().hex())
+    }
+
     @Test fun otherSysexIgnored() {
         assertNull(Protocol.replyFor(b(0xF0, 0x7D, 0, 0, 0x1A, 0xF7), IntArray(8)))
         assertNull(Protocol.replyFor(b(0xF0, 0x41, 0, 0, 0x21, 0xF7), IntArray(8)))

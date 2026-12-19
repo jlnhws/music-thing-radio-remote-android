@@ -8,7 +8,7 @@ The binary isn't included here. To look at it yourself:
 ```
 python3 scripts/uf2bin.py radio_music_v1.0.1.uf2 rm.bin   # 0x10000000..0x1003bd00
 pip install capstone
-python3 scripts/dis.py rm.bin 0x10002a60 0x10002be0
+python3 scripts/disasm.py rm.bin 0x10002a60 0x10002be0
 ```
 
 It runs on an RP2040 using TinyUSB, with the native USB controller in host mode.
@@ -53,3 +53,16 @@ The status byte is masked with `0xF0`, so any MIDI channel works.
 | Everything else | Ignored |
 
 The behaviour of each note is clear from the code. The names in brackets are my reading of the Radio Remote panel.
+
+## Emulator
+
+`scripts/emulate.py` runs the real parser in Unicorn and feeds it the app's messages, printing what changes in the module's state and what it sends back:
+
+```
+pip install unicorn
+python3 scripts/emulate.py rm.bin
+```
+
+`ProtocolTest.matches8muDefaults` checks that the app's bytes match the 8mu firmware's defaults, so together they cover app → 8mu → Radio Music.
+
+Notable results: the parser never checks the heartbeat, so a plain MIDI controller sending these CCs and notes is accepted. When the 1.2 s timeout runs out, the module only releases pause and gyro.

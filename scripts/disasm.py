@@ -1,4 +1,4 @@
-# usage: dis.py rm.bin 0x10002a60 0x10002be0
+# usage: disasm.py rm.bin 0x10002a60 0x10002be0
 import sys
 from capstone import *
 d=open(sys.argv[1],'rb').read();B=0x10000000
