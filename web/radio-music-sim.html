@@ -1,0 +1,188 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>radio music sim</title>
+<style>
+  body { font: 14px/1.4 ui-monospace, Menlo, monospace; margin: 16px; background: #111; color: #ddd; }
+  select, button { font: inherit; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .state { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; margin-bottom: 12px; }
+  .cell { background: #222; padding: 6px; border-radius: 4px; }
+  .cell b { display: block; color: #8cf; }
+  .bar { height: 6px; background: #8cf; margin-top: 4px; }
+  #status { padding: 4px 8px; border-radius: 4px; background: #522; }
+  #status.ok { background: #253; }
+  #log { height: 50vh; overflow: auto; background: #000; padding: 8px; white-space: pre; }
+  .ok { color: #7d7; } .ign { color: #888; } .bad { color: #f77; } .out { color: #fc6; }
+</style>
+
+<div class="row">
+  <label>in <select id="in"></select></label>
+  <label>out <select id="out"></select></label>
+  <label>heartbeat ms <input id="hb" type="number" value="500" style="width:6em"></label>
+  <label><input id="showHb" type="checkbox"> show heartbeats</label>
+  <label><input id="showIgn" type="checkbox"> show ignored</label>
+  <button id="clear">clear</button>
+  <span id="status">not connected</span>
+</div>
+<div class="state" id="state"></div>
+<div id="log"></div>
+
+<script>
+// Mirrors the radio music mk2 v1.0.1 parser @ 0x10002a60, see radio-music.md
+const SLIDERS = ['speed', 'speed range', 'start', 'end', 'speed mode', 'loop mode', 'tuner mode', 'pulse mode'];
+const GESTURES = ['lift front', 'lift back', 'lift right', 'lift left'];
+const HEARTBEAT = [0xF0, 0x7D, 0x00, 0x00, 0x21, 0xF7];
+const REQ_FADERS = [0xF0, 0x7D, 0x00, 0x00, 0x12, 0xF7];
+const READ_BUF = 16; // tuh_midi_stream_read bufsize used by the fw
+
+const st = {
+  sliders: Array(8).fill(null), gestures: Array(4).fill(0),
+  hold36: 0, flag48: 0, motion60: 0, toggle72: 0, resets: 0,
+  connected: false, timeout: 0,
+};
+
+let midi, input, output;
+const $ = id => document.getElementById(id);
+const hex = a => [...a].map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+
+function log(cls, msg, hb = false) {
+  if (cls === 'ign' && !$('showIgn').checked) return;
+  if (hb && !$('showHb').checked) return;
+  const t = new Date().toISOString().slice(11, 23);
+  const el = document.createElement('div');
+  el.className = cls;
+  el.textContent = `${t} ${msg}`;
+  $('log').appendChild(el);
+  if ($('log').childNodes.length > 2000) $('log').firstChild.remove();
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+function send(bytes, why, hb = false) {
+  if (!output) return log('bad', 'no output selected', hb);
+  try { output.send(bytes); } catch (e) { return log('bad', `send failed: ${e}`); }
+  log('out', `-> ${hex(bytes)}  ${why}`, hb);
+}
+window.onerror = (m) => log('bad', 'err: ' + m);
+
+function parse(d) {
+  const h = hex(d);
+  if (d[0] === 0xF0) {
+    if (d.length > READ_BUF) log('bad', `<- ${h}  sysex is ${d.length} bytes, fw reads ${READ_BUF} at a time so it gets split`);
+    if (d.length <= 4) return log('ign', `<- ${h}  short sysex`);
+    if (d[1] !== 0x7D || d[2] !== 0 || d[3] !== 0) return log('ign', `<- ${h}  not 7D 00 00`);
+    if (d[4] === 0x12) {
+      if (d.length <= 12) return log('bad', `<- ${h}  0x12 reply too short (needs >= 13)`);
+      for (let i = 0; i < 8; i++) st.sliders[i] = d[5 + i];
+      return log('ok', `<- ${h}  fader positions ${[...d.slice(5, 13)].join(',')}`);
+    }
+    if (d[4] === 0x20) {
+      const first = !st.connected;
+      st.connected = true;
+      st.timeout = 1200;
+      log('ok', `<- ${h}  heartbeat reply${first ? ' (first)' : ''}`, !first);
+      if (first) send(REQ_FADERS, 'ask fader positions');
+      return;
+    }
+    return log('ign', `<- ${h}  sysex cmd ${d[4].toString(16)} not handled`);
+  }
+  if (d.length !== 3) return log('ign', `<- ${h}  len ${d.length}, only 3 byte msgs handled`);
+  const type = d[0] & 0xF0, ch = (d[0] & 0x0F) + 1, a = d[1], v = d[2];
+  if (type === 0xB0) {
+    if (a >= 34 && a <= 41) { st.sliders[a - 34] = v; return log('ok', `<- ${h}  ch${ch} ${SLIDERS[a - 34]} = ${v}`); }
+    if (a >= 42 && a <= 45) {
+      st.gestures[a - 42] = v;
+      return log(st.motion60 ? 'ok' : 'ign', `<- ${h}  ch${ch} ${GESTURES[a - 42]} = ${v}${st.motion60 ? '' : ' (stored, motion off)'}`);
+    }
+    return log('ign', `<- ${h}  CC ${a} unused`);
+  }
+  const on = type === 0x90 && v > 0;
+  if (type === 0x80 || (type === 0x90 && v === 0)) {
+    if (a === 36) { st.hold36 = 0; return log('ok', `<- ${h}  note 36 off`); }
+    if (a === 48) { st.flag48 = 0; return log('ok', `<- ${h}  note 48 off`); }
+    if (a === 60) { st.motion60 = 0; return log('ok', `<- ${h}  motion off`); }
+    return log('ign', `<- ${h}  note ${a} off unused`);
+  }
+  if (on) {
+    if (a === 36) { st.hold36 = 1; return log('ok', `<- ${h}  note 36 on`); }
+    if (a === 48) { st.flag48 = 1; st.resets++; return log('ok', `<- ${h}  note 48 on (trigger)`); }
+    if (a === 60) { st.motion60 = 1; return log('ok', `<- ${h}  motion on`); }
+    if (a === 72) { st.toggle72 ^= 1; return log('ok', `<- ${h}  note 72 toggle -> ${st.toggle72}`); }
+    return log('ign', `<- ${h}  note ${a} unused`);
+  }
+  log('ign', `<- ${h}  status ${type.toString(16)} unused`);
+}
+
+function render() {
+  const cells = SLIDERS.map((n, i) => cell(`cc${34 + i} ${n}`, st.sliders[i]))
+    .concat(GESTURES.map((n, i) => cell(`cc${42 + i} ${n}`, st.gestures[i])))
+    .concat([
+      cell('note 36', st.hold36), cell('note 48 (trig ' + st.resets + ')', st.flag48),
+      cell('note 60 motion', st.motion60), cell('note 72 toggle', st.toggle72),
+    ]);
+  $('state').innerHTML = cells.join('');
+  $('status').textContent = st.connected ? `connected (${st.timeout})` : 'not connected';
+  $('status').className = st.connected ? 'ok' : '';
+}
+const cell = (label, v) =>
+  `<div class="cell"><b>${label}</b>${v ?? '-'}<div class="bar" style="width:${((v ?? 0) / 127) * 100}%"></div></div>`;
+
+function tick(ms) {
+  if (!st.connected) return;
+  st.timeout -= ms;
+  if (st.timeout <= 0) { st.connected = false; log('bad', 'no heartbeat reply in 1200ms, would drop'); }
+}
+
+function fill(sel, ports, cur) {
+  sel.innerHTML = '';
+  for (const p of ports.values()) sel.add(new Option(p.name, p.id, false, p.id === cur));
+}
+
+function pick() {
+  if (input) input.onmidimessage = null;
+  input = midi.inputs.get($('in').value);
+  output = midi.outputs.get($('out').value);
+  if (input) input.onmidimessage = e => parse(e.data);
+  st.connected = false;
+  log('out', `using in=${input?.name} out=${output?.name}`);
+}
+
+// chrome throttles timers in background tabs to ~1/min, worker timers keep running
+const hbWorker = new Worker(URL.createObjectURL(new Blob(
+  ['let t; onmessage = e => { clearInterval(t); t = setInterval(() => postMessage(0), e.data); };'],
+  { type: 'text/javascript' })));
+let hbMs = 500;
+hbWorker.onmessage = () => { send(HEARTBEAT, 'heartbeat', true); tick(hbMs); };
+
+function startHb() {
+  hbMs = +$('hb').value || 500;
+  hbWorker.postMessage(hbMs);
+}
+
+navigator.requestMIDIAccess({ sysex: true }).then(m => {
+  midi = m;
+  // keep the current port if it's still there, else grab the pixel; re-pick on replug
+  const want = (ports, cur) => {
+    const all = [...ports.values()];
+    return (cur && all.find(p => p.id === cur.id && p.state === 'connected'))
+      || all.find(p => /pixel|android|8mu|music thing/i.test(p.name))
+      || all[0];
+  };
+  const refresh = e => {
+    const i = want(midi.inputs, input), o = want(midi.outputs, output);
+    fill($('in'), midi.inputs, i?.id);
+    fill($('out'), midi.outputs, o?.id);
+    const replugged = e?.port?.state === 'connected' && (e.port.id === i?.id || e.port.id === o?.id);
+    if (i !== input || o !== output || replugged) pick();
+  };
+  refresh();
+  midi.onstatechange = refresh;
+  $('in').onchange = $('out').onchange = pick;
+  pick();
+  startHb();
+}, e => log('bad', 'no midi: ' + e));
+
+$('hb').onchange = startHb;
+$('clear').onclick = () => { $('log').innerHTML = ''; };
+setInterval(render, 50);
+</script>
